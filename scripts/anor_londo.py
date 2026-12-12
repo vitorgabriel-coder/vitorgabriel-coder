@@ -1,6 +1,6 @@
 """Anor Londo • arte procedural e calendário de contribuições do GitHub."""
 import argparse
-import json
+import re
 import math
 import os
 import random
@@ -8,35 +8,80 @@ import urllib.request
 from pathlib import Path
 from PIL import Image, ImageDraw
 
-QUERY = """query($login:String!) {
- user(login:$login) { contributionsCollection { contributionCalendar {
- weeks { contributionDays { weekday contributionCount contributionLevel } }
- } } }
-}"""
-LEVEL = dict(NONE=0, FIRST_QUARTILE=1, SECOND_QUARTILE=2,
-             THIRD_QUARTILE=3, FOURTH_QUARTILE=4)
+from datetime import date, timedelta
+from html.parser import HTMLParser
+
+
+class CalendarPage(HTMLParser):
+    
+    def __init__(self):
+        super().__init__()
+        self.days = {}
+        self.headings = []
+        self.in_heading = False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag in ("h1", "h2", "h3"):
+            self.in_heading = True
+        if tag == "td" and a.get("data-date") and "data-level" in a:
+            day = date.fromisoformat(a["data-date"])
+            level = int(a["data-level"])
+            if not 0 <= level <= 4:
+                raise ValueError("Intensidade inesperada no GitHub")
+            self.days[day] = level
+
+    def handle_endtag(self, tag):
+        if tag in ("h1", "h2", "h3"):
+            self.in_heading = False
+
+    def handle_data(self, data):
+        if self.in_heading:
+            self.headings.append(data)
+
+    def weeks(self):
+        if not 365 <= len(self.days) <= 378:
+            raise ValueError("Calendário público incompleto. GIF anterior preservado.")
+        first, last = min(self.days), max(self.days)
+        if (last-first).days + 1 != len(self.days):
+            raise ValueError("Faltam datas no calendário do GitHub.")
+        sunday = first - timedelta(days=(first.weekday()+1)%7)
+        weeks = [{} for _ in range((last-sunday).days//7+1)]
+        if not 52 <= len(weeks) <= 54:
+            raise ValueError("Número de semanas inesperado.")
+        for day, level in self.days.items():
+            col, row = divmod((day-sunday).days, 7)
+            weeks[col][row] = level
+        active = sum(v > 0 for v in self.days.values())
+        heading = " ".join(" ".join(self.headings).split())
+        m = re.search(r'([0-9,]+) contributions? in the last year', heading, re.I)
+        total = int(m[1].replace(",", "")) if m else None
+        if total is not None and total < active:
+            raise ValueError("Total incompatível com os dias ativos.")
+        msg = f"Calendário público de {first} a {last} • {active} dias ativos"
+        if total is not None:
+            msg += f" • {total} contribuições"
+        print(msg)
+        if os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                print(msg, file=f)
+        return weeks
 
 
 def calendar(login):
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if not token:
-        raise SystemExit("Defina GITHUB_TOKEN ou GH_TOKEN para consultar o GitHub.")
-    req = urllib.request.Request("https://api.github.com/graphql",
-        json.dumps(dict(query=QUERY, variables=dict(login=login))).encode(),
-        {"Authorization": "Bearer " + token, "Content-Type": "application/json",
-         "User-Agent": "anor-londo"})
+    if not re.fullmatch(r"[a-zA-Z0-9-]{1,39}", login):
+        raise ValueError("Usuário inválido")
+    req = urllib.request.Request(
+        f"https://github.com/users/{login}/contributions",
+        headers={"User-Agent": "Anor-Londo-Profile-Calendar",
+                 "Accept": "text/html", "Accept-Language": "en-US"})
+    page = CalendarPage()
     with urllib.request.urlopen(req, timeout=30) as response:
-        data = json.load(response)
-    if data.get("errors") or not data["data"]["user"]:
-        raise RuntimeError(data.get("errors") or "Perfil indisponível")
-    weeks = data["data"]["user"]["contributionsCollection"]["contributionCalendar"]["weeks"]
-    if not 52 <= len(weeks) <= 54:
-        raise ValueError("Calendário incompleto")
-    return [{d["weekday"]: LEVEL[d["contributionLevel"]] if d["contributionCount"] else 0
-             for d in w["contributionDays"]} for w in weeks]
+        page.feed(response.read().decode("utf-8"))
+    page.close()
+    return page.weeks()
 
 
-# Paleta comum a todos os quadros, sem dithering.
 PAL = bytes.fromhex("""
 0d0e12 16171d 202128 2b2c34 393b43 50525a 737479 99999a
 c5c2b7 eee4ca 41251f 71351f a94a20 e47728 ffac42 ffda83
@@ -59,7 +104,7 @@ def backdrop():
     im.putpalette(PAL)
     d = ImageDraw.Draw(im)
     rng = random.Random(47)
-    # Luz do poente entre nuvens de borda dourada
+  
     for y,c in [(0,28),(6,29),(13,30),(20,31),(28,32),(37,33),(47,34),(60,35)]:
         d.rectangle((0,y,W,G),c)
     for r,c in [(34,33),(28,34),(23,35),(17,36)]:
@@ -78,7 +123,7 @@ def backdrop():
     for i in range(64):
         x,y=rng.randrange(W),rng.randrange(24,63)
         d.line((x,y,x+rng.randrange(2,14),y),rng.choice([33,34,35]))
-    # Pináculos, janelas estreitas e contrafortes
+
     def tower(x,y,w,shade,lit):
         b=y+3*w
         d.rectangle((x-w,b,x+w,G),shade)
@@ -104,7 +149,7 @@ def backdrop():
     for x,y,w in [(60,27,3),(95,33,3),(172,26,4),(182,36,3),(267,28,4),
                   (274,35,3),(301,22,4),(366,19,4),(379,29,3),(451,17,4)]:
         tower(x,y,w,38,32)
-    # Pontes suspensas sobre a cidade
+
     for x in range(-10,W,38):
         d.rectangle((x,52,x+38,55),37)
         d.line((x,52,x+38,52),22)
@@ -127,7 +172,7 @@ def backdrop():
             d.line((x+3*j,56,x+3*j,65),21)
     for x,y,w in [(3,4,6),(111,26,4),(162,23,4),(308,22,4),(356,19,4),(462,5,6)]:
         tower(x,y,w,1,20)
-    # Galeria sombreada atrás do duelo
+   
     for x in (405,421,437,453):
         d.polygon([(x-8,73),(x-8,55),(x,43),(x+8,55),(x+8,73)],17)
         d.line((x-8,55,x,43,x+8,55),19)
@@ -143,7 +188,7 @@ def backdrop():
         d.line((x,80,x+9,80),6)
         d.line((x+3,83,x+10,83),2)
     d.rectangle((0,84,W,H),0)
-    # Vitral sob o campanário, fora da grade
+    
     for side in (-1,1):
         for i in range(3):
             a=427+side*(14+6*i)
@@ -156,7 +201,7 @@ def backdrop():
     diamond(d,427,100,2,22)
     d.line((427,113,427,130),21)
     d.polygon([(173,14),(182,6),(282,6),(291,14),(282,22),(182,22)],16,21)
-    # Letras de 5 x 7
+   
     glyph = dict(A='0e1111111f1111',R='1e11111e141211',D='1e11111111111e',
                  O='0e11111111110e',U='1111111111110e',L='1010101010101f',
                  T='1f040404040404',I='0e04040404040e',M='111b1515111111',
@@ -209,7 +254,7 @@ def ease(t,start,end):
 
 
 def boss(d,t):
-    # Sacristão de Chumbo, armadura de bronze dourado e elmo de falcão
+   
     fall=ease(t,98,108)
     x=428+round(6*fall)
     y=G+round(15*fall)
@@ -218,7 +263,7 @@ def boss(d,t):
     def line(c,*pts):
         d.line([(x+a,y+b) for a,b in pts],c)
     flutter=round(2*math.sin(t*.35))
-    # Pano bifurcado e grevas articuladas
+    
     poly(24,(2,-27),(13,-22),(22,-6+flutter),(16,-8),(19,-1),(5,-7))
     line(25,(10,-22),(18,-8+flutter))
     for side in (-1,1):
@@ -234,19 +279,19 @@ def boss(d,t):
     poly(22,(-10,-28),(7,-29),(4,-24),(-3,-20),(-8,-23))
     diamond(d,x-2,y-25,3,19)
     diamond(d,x-2,y-25,1,15)
-    # Ombreiras em forma de asas
+   
     for k in (-1,1):
         for j in (6,3,0):
             tip=k*(18-j)
             poly(0,(6*k,-26+j),(tip,-35+j),(14*k,-24+j),(8*k,-22+j))
             poly(21,(7*k,-26+j),(tip,-33+j),(12*k,-25+j),(9*k,-24+j))
             line(23,(7*k,-26+j),(tip,-34+j))
-    # Penacho rubro
+    
     poly(24,(-5,-39),(3,-47),(12,-48),(26,-41+flutter),(17,-42+flutter),
          (22,-37+flutter),(6,-41),(0,-36))
     poly(26,(-4,-39),(1,-46),(10,-48),(24,-42+flutter),(12,-44),(4,-43))
     line(27,(0,-44),(6,-47),(14,-46+flutter))
-    # Máscara de falcão com visor estreito
+    
     poly(0,(-14,-32),(-8,-41),(1,-43),(7,-38),(2,-28),(-6,-26),(-8,-31))
     poly(21,(-12,-33),(-7,-40),(1,-42),(5,-38),(0,-29),(-5,-28),(-6,-34))
     poly(22,(-13,-32),(-7,-40),(0,-41),(-4,-36))
@@ -254,7 +299,7 @@ def boss(d,t):
     poly(0,(-10,-35),(1,-37),(-6,-32))
     line(9 if 65<t<98 else 14,(-9,-35),(-5,-35))
     line(23,(5,-39),(-2,-33),(-4,-28))
-    # Lança do Sacristão. A ponta descreve um arco contínuo sobre a esquiva.
+
     lift=ease(t,65,77)
     sweep=ease(t,78,86)
     hx=x-13+round(2*lift-9*sweep)
@@ -270,7 +315,7 @@ def boss(d,t):
             d.arc((hx-r,hy-r,hx+r,hy+r),start,max(start+1,min(249,start+48)),[9,22,21][j])
     d.line((x-11,y-24,hx,hy),1,6)
     d.line((x-11,y-25,hx,hy-1),21,2)
-    # Haste dourada com uma pequena flâmula carmesim
+  
     d.line([point(-16),point(43)],0,4)
     d.line([point(-16),point(43)],21,2)
     d.line([point(-16,1),point(43,1)],23)
@@ -293,7 +338,7 @@ def boss(d,t):
 
 def knight(d,t,x):
     if 79<=t<=87:
-        # Rolamento sob o arco do golpe
+
         disk(d,x,G-6,6,0)
         disk(d,x,G-6,5,5)
         a=(t-79)*.78
@@ -350,7 +395,7 @@ def frame(bg,weeks,t):
         for row,level in week.items():
             b=87+row*7
             passed=x>=a+2
-            tone=(2,11,12,13,14)[level] if passed else (4 if level else 2)
+            tone=(2,11,12,13,14)[level] if passed else (2,20,21,22,23)[level]
             d.rectangle((a,b,a+4,b+4),tone)
             d.line((a+1,b,a+3,b),tone+1)
             if level and passed:
@@ -382,7 +427,7 @@ def frame(bg,weeks,t):
             p=round(426+s*math.cos(i*2.4))
             q=round(58+s*math.sin(i*2.4)-s*.45)
             d.line((p,q,p+1,q-1),[13,15,22][i%3])
-    # O chão recorta as figuras quando o Sacristão cai.
+
     im.paste(bg.crop((0,G+1,W,85)),(0,G+1))
     if t<67:
         d.line((x-13,80,x,80),13)
@@ -397,7 +442,7 @@ def render(weeks,out):
     for t in range(128):
         im=frame(bg,weeks,t)
         if t>=110:
-            # A onda repõe a cena em faixas, evitando um clarão de tela inteira.
+
             edge=round(469-500*ease(t,110,128))
             for y in range(H):
                 p=max(0,min(W,edge+round(12*((y-24)/120)**2)))
